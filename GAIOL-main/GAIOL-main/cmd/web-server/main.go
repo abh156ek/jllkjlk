@@ -1,0 +1,885 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/joho/godotenv"
+	"gaiol/internal/auth"
+	"gaiol/internal/database"
+	"gaiol/internal/models"
+	"gaiol/internal/models/adapters"
+	"gaiol/internal/monitoring"
+	"gaiol/internal/reasoning"
+	"gaiol/internal/uaip"
+)
+
+var (
+	registry      *models.Registry
+	router        *models.ModelRouter
+	dbClient      *database.Client
+	dbAvailable   bool
+	authAPI       *auth.AuthAPI
+	reasoningAPI  *reasoning.ReasoningAPI
+	metrics       *monitoring.MetricsService
+)
+
+func main() {
+	// Load environment variables
+	if err := loadEnv(); err != nil {
+		log.Printf("Warning: Failed to load .env file: %v", err)
+	}
+
+	// Initialize adapters
+	openRouterKey := os.Getenv("OPENROUTER_API_KEY")
+	hfKey := os.Getenv("HUGGINGFACE_API_KEY")
+
+	if openRouterKey == "" {
+		log.Fatal("❌ OPENROUTER_API_KEY is required")
+	}
+
+	var orAdapter, hfAdapter models.ModelAdapter
+	orAdapter = adapters.NewOpenRouterAdapter("", openRouterKey)
+	log.Println("✅ OpenRouter adapter initialized")
+
+	if hfKey != "" {
+		hfAdapter = adapters.NewHuggingFaceAdapter("", hfKey)
+		log.Println("✅ HuggingFace adapter initialized")
+	} else {
+		// Use dummy adapter if HF not available
+		hfAdapter = &DummyAdapter{}
+	}
+
+	// Create registry
+	registry = models.NewRegistry(orAdapter, hfAdapter)
+	log.Printf("📋 Registry initialized with %d models", registry.Count())
+
+	// Initialize database (optional)
+	var tracker *models.PerformanceTracker
+	dbClient, err := database.NewClient()
+	if err != nil {
+		log.Printf("⚠️  Database not available: %v - authentication features disabled", err)
+		dbClient = nil
+		dbAvailable = false
+	} else if dbClient != nil {
+		// Test database connection - check if client is properly initialized
+		if dbClient.Client == nil {
+			log.Printf("⚠️  Database client is nil - authentication features disabled")
+			dbClient = nil
+			dbAvailable = false
+		} else {
+			log.Println("✅ Database client initialized")
+			authAPI = auth.NewAuthAPI(dbClient)
+			tracker = models.NewPerformanceTracker(dbClient)
+			tracker.RefreshCache(context.Background())
+			log.Println("✅ Performance tracker initialized")
+			dbAvailable = true
+		}
+	} else {
+		dbAvailable = false
+		log.Println("⚠️  Database not available - authentication features disabled")
+	}
+
+	// Create router
+	router = models.NewModelRouter(registry, tracker)
+	log.Println("✅ Model router initialized")
+
+	// Initialize reasoning API
+	reasoningAPI = reasoning.NewReasoningAPI(router)
+	log.Println("✅ Reasoning API initialized")
+
+	// Initialize metrics
+	metrics = monitoring.NewMetricsService()
+	log.Println("✅ Metrics service initialized")
+
+	// Register routes
+	registerRoutes()
+
+	// Start server
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+
+	server := &http.Server{
+		Addr:         ":" + port,
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 30 * time.Second,
+		IdleTimeout:  120 * time.Second,
+	}
+
+	// Graceful shutdown
+	go func() {
+		sigint := make(chan os.Signal, 1)
+		signal.Notify(sigint, os.Interrupt, syscall.SIGTERM)
+		<-sigint
+
+		log.Println("🛑 Shutting down server...")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		if err := server.Shutdown(ctx); err != nil {
+			log.Printf("Server shutdown error: %v", err)
+		}
+	}()
+
+	log.Printf("🚀 GAIOL Web Server starting on http://localhost:%s", port)
+	log.Printf("📊 Health check: http://localhost:%s/health", port)
+	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("Server failed to start: %v", err)
+	}
+}
+
+func loadEnv() error {
+	// Try to load .env file
+	if _, err := os.Stat(".env"); err == nil {
+		if err := godotenv.Load(".env"); err != nil {
+			return fmt.Errorf("failed to load .env file: %w", err)
+		}
+		log.Println("✅ Loaded environment variables from .env file")
+		return nil
+	}
+	return nil
+}
+
+func registerRoutes() {
+	// CORS middleware
+	cors := corsMiddleware
+
+	// 1. Root and System Routes (public)
+	http.HandleFunc("/", noCacheFileServer)
+	http.HandleFunc("/health", handleHealth)
+
+	// 2. Model Routes (public, specific first)
+	http.HandleFunc("/api/models/free", cors(handleListFreeModels))
+	http.HandleFunc("/api/models", cors(handleListModels))
+	http.HandleFunc("/api/models/", cors(handleModelsByProvider))
+
+	// 3. Authentication Routes (public, only if database available)
+	if dbAvailable && authAPI != nil {
+		http.HandleFunc("/api/auth/signup", cors(handleSignUp))
+		http.HandleFunc("/api/auth/signin", cors(handleSignIn))
+		http.HandleFunc("/api/auth/signout", cors(handleSignOut))
+		http.HandleFunc("/api/auth/session", cors(handleGetSession))
+		http.HandleFunc("/api/auth/refresh", cors(handleRefreshToken))
+		http.HandleFunc("/api/auth/user", cors(handleGetUser))
+	}
+
+	// 4. Query Routes (auth optional - works with or without database)
+	// If database is available, use auth middleware (but make it optional)
+	// If database is not available, allow queries without auth
+	if dbAvailable && authAPI != nil {
+		// Use auth middleware but make it optional (allow requests without auth)
+		authMiddleware := auth.AuthMiddleware(dbClient)
+		http.Handle("/api/query", optionalAuthMiddleware(authMiddleware, cors(handleQuery)))
+		http.Handle("/api/query/smart", optionalAuthMiddleware(authMiddleware, cors(handleQuerySmart)))
+		http.Handle("/api/query/model", optionalAuthMiddleware(authMiddleware, cors(handleQueryModel)))
+	} else {
+		// No database: allow queries without auth
+		http.HandleFunc("/api/query", cors(handleQuery))
+		http.HandleFunc("/api/query/smart", cors(handleQuerySmart))
+		http.HandleFunc("/api/query/model", cors(handleQueryModel))
+	}
+
+	// 5. Reasoning Routes
+	http.HandleFunc("/api/reasoning/start", cors(handleReasoningStart))
+	http.HandleFunc("/api/reasoning/status/", cors(handleReasoningStatus))
+	http.HandleFunc("/api/reasoning/ws", cors(handleReasoningWebSocket))
+	http.HandleFunc("/api/monitoring/stats", cors(handleMonitoringStats))
+}
+
+// ============================================================================
+// CORS Middleware
+// ============================================================================
+
+func corsMiddleware(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		w.Header().Set("Access-Control-Max-Age", "3600")
+
+		if r.Method == "OPTIONS" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+
+		next(w, r)
+	}
+}
+
+// optionalAuthMiddleware wraps auth middleware but allows requests without auth to pass through
+func optionalAuthMiddleware(authMiddleware func(http.Handler) http.Handler, next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Check if auth header is present
+		authHeader := r.Header.Get("Authorization")
+		if authHeader == "" {
+			// No auth header - allow request to proceed without auth
+			next(w, r)
+			return
+		}
+
+		// Auth header present - use auth middleware
+		authMiddleware(next).ServeHTTP(w, r)
+	})
+}
+
+// ============================================================================
+// File Server (no cache)
+// ============================================================================
+
+func noCacheFileServer(w http.ResponseWriter, r *http.Request) {
+	// Disable caching
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Expires", "0")
+
+	// Handle root path - serve index.html directly without redirect
+	if r.URL.Path == "/" || r.URL.Path == "" {
+		file, err := os.Open("./web/index.html")
+		if err != nil {
+			http.Error(w, "index.html not found", http.StatusNotFound)
+			return
+		}
+		defer file.Close()
+		
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		http.ServeContent(w, r, "index.html", time.Time{}, file)
+		return
+	}
+
+	// For all other paths, serve from ./web directory
+	// Use StripPrefix to serve files correctly
+	fs := http.FileServer(http.Dir("./web"))
+	http.StripPrefix("/", fs).ServeHTTP(w, r)
+}
+
+// ============================================================================
+// Health Check
+// ============================================================================
+
+func handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	health := map[string]interface{}{
+		"status":  "healthy",
+		"models":  registry.Count(),
+		"version": "1.0.0",
+		"time":    time.Now().Format(time.RFC3339),
+	}
+
+	// Check database availability
+	health["database"] = map[string]interface{}{
+		"connected": dbAvailable,
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(health)
+}
+
+// ============================================================================
+// Model Listing Handlers
+// ============================================================================
+
+func handleListModels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	models := registry.ListModels()
+	response := map[string]interface{}{
+		"models": convertModelsToJSON(models),
+		"count":  len(models),
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(response)
+}
+
+func handleListFreeModels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	freeModels := registry.FindFreeModels()
+	response := map[string]interface{}{
+		"models": convertModelsToJSON(freeModels),
+		"count":  len(freeModels),
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(response)
+}
+
+func handleModelsByProvider(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	// Extract provider from path: /api/models/{provider}
+	path := strings.TrimPrefix(r.URL.Path, "/api/models/")
+	provider := strings.TrimSuffix(path, "/")
+
+	if provider == "" {
+		http.Error(w, "Provider is required", http.StatusBadRequest)
+		return
+	}
+
+	models := registry.FindModelsByProvider(provider)
+	response := map[string]interface{}{
+		"provider": provider,
+		"models":   convertModelsToJSON(models),
+		"count":    len(models),
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(response)
+}
+
+func convertModelsToJSON(models []models.ModelMetadata) []map[string]interface{} {
+	result := make([]map[string]interface{}, len(models))
+	for i, m := range models {
+		result[i] = map[string]interface{}{
+			"id":             string(m.ID),
+			"provider":       m.Provider,
+			"model_name":     m.ModelName,
+			"display_name":   m.DisplayName,
+			"cost_per_token": m.CostInfo.CostPerToken,
+			"capabilities":   m.Capabilities,
+			"quality_score":  m.QualityScore,
+			"context_window": m.ContextWindow,
+			"max_tokens":     m.MaxTokens,
+			"tags":           m.Tags,
+		}
+	}
+	return result
+}
+
+// ============================================================================
+// Query Handlers
+// ============================================================================
+
+func handleQuery(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		Prompt      string   `json:"prompt"`
+		Models      []string `json:"models"`
+		MaxTokens   int      `json:"max_tokens"`
+		Temperature float64  `json:"temperature"`
+	}
+
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid JSON: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	if req.Prompt == "" {
+		http.Error(w, "prompt is required", http.StatusBadRequest)
+		return
+	}
+
+	if req.MaxTokens == 0 {
+		req.MaxTokens = 300
+	}
+	if req.Temperature == 0 {
+		req.Temperature = 0.7
+	}
+
+	// Execute queries for all requested models
+	ctx := r.Context()
+	results := make([]map[string]interface{}, 0, len(req.Models))
+
+	for _, modelID := range req.Models {
+		modelMeta, err := registry.GetModel(models.ModelID(modelID))
+		if err != nil {
+			// Try with openrouter: prefix
+			modelMeta, err = registry.GetModel(models.ModelID("openrouter:" + modelID))
+			if err != nil {
+				results = append(results, map[string]interface{}{
+					"model_id": modelID,
+					"error":    "Model not found: " + err.Error(),
+				})
+				continue
+			}
+		}
+
+		uaipReq := &uaip.UAIPRequest{
+			UAIP: uaip.UAIPHeader{
+				Version:   uaip.ProtocolVersion,
+				MessageID: fmt.Sprintf("query-%d", time.Now().UnixNano()),
+				Timestamp: time.Now(),
+			},
+			Payload: uaip.Payload{
+				Input: uaip.PayloadInput{
+					Data:   req.Prompt,
+					Format: "text",
+				},
+				OutputRequirements: uaip.OutputRequirements{
+					MaxTokens:   req.MaxTokens,
+					Temperature: req.Temperature,
+				},
+			},
+		}
+
+		resp, err := modelMeta.Adapter.GenerateText(ctx, modelMeta.ModelName, uaipReq)
+		if err != nil {
+			results = append(results, map[string]interface{}{
+				"model_id": modelID,
+				"error":    err.Error(),
+			})
+			continue
+		}
+
+		results = append(results, map[string]interface{}{
+			"model_id":    modelID,
+			"response":    resp.Result.Data,
+			"tokens_used": resp.Result.TokensUsed,
+			"cost":        resp.Metadata.CostInfo.TotalCost,
+			"latency_ms":  resp.Result.ProcessingMs,
+			"quality":     resp.Result.Quality,
+		})
+	}
+
+	response := map[string]interface{}{
+		"results": results,
+		"count":   len(results),
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(response)
+}
+
+func handleQuerySmart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		Prompt      string  `json:"prompt"`
+		Strategy    string  `json:"strategy"`
+		Task        string  `json:"task"`
+		MaxTokens   int     `json:"max_tokens"`
+		Temperature float64 `json:"temperature"`
+	}
+
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid JSON: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	if req.Prompt == "" {
+		http.Error(w, "prompt is required", http.StatusBadRequest)
+		return
+	}
+
+	if req.MaxTokens == 0 {
+		req.MaxTokens = 200
+	}
+	if req.Temperature == 0 {
+		req.Temperature = 0.7
+	}
+	if req.Strategy == "" {
+		req.Strategy = "free_only"
+	}
+	if req.Task == "" {
+		req.Task = "generate"
+	}
+
+	// Map strategy string to RoutingStrategy
+	var strategy models.RoutingStrategy
+	switch req.Strategy {
+	case "lowest_cost":
+		strategy = models.StrategyLowestCost
+	case "highest_quality":
+		strategy = models.StrategyHighestQuality
+	case "balanced":
+		strategy = models.StrategyBalanced
+	case "free_only":
+		strategy = models.StrategyFreeOnly
+	default:
+		strategy = models.StrategyFreeOnly
+	}
+
+	// Map task string to TaskType
+	var task models.TaskType
+	switch req.Task {
+	case "generate":
+		task = models.TaskGenerate
+	case "analyze":
+		task = models.TaskAnalyze
+	case "summarize":
+		task = models.TaskSummarize
+	case "code":
+		task = models.TaskCode
+	case "logic":
+		task = models.TaskLogic
+	default:
+		task = models.TaskGenerate
+	}
+
+	routeConfig := models.RoutingConfig{
+		Strategy: strategy,
+		Task:     task,
+		MaxCost:  0.001, // Default max cost
+	}
+
+	model, err := router.Route(routeConfig)
+	if err != nil {
+		http.Error(w, "Routing failed: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	uaipReq := &uaip.UAIPRequest{
+		UAIP: uaip.UAIPHeader{
+			Version:   uaip.ProtocolVersion,
+			MessageID: fmt.Sprintf("smart-%d", time.Now().UnixNano()),
+			Timestamp: time.Now(),
+		},
+		Payload: uaip.Payload{
+			Input: uaip.PayloadInput{
+				Data:   req.Prompt,
+				Format: "text",
+			},
+			OutputRequirements: uaip.OutputRequirements{
+				MaxTokens:   req.MaxTokens,
+				Temperature: req.Temperature,
+			},
+		},
+	}
+
+	ctx := r.Context()
+	resp, err := router.RouteAndExecute(ctx, routeConfig, uaipReq)
+	if err != nil {
+		http.Error(w, "Query execution failed: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	response := map[string]interface{}{
+		"model_id":    string(model.ID),
+		"model_name":  model.DisplayName,
+		"response":    resp.Result.Data,
+		"tokens_used": resp.Result.TokensUsed,
+		"cost":        resp.Metadata.CostInfo.TotalCost,
+		"latency_ms":  resp.Result.ProcessingMs,
+		"quality":     resp.Result.Quality,
+		"strategy":    req.Strategy,
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(response)
+}
+
+func handleQueryModel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		Prompt      string  `json:"prompt"`
+		ModelID     string  `json:"model_id"`
+		MaxTokens   int     `json:"max_tokens"`
+		Temperature float64 `json:"temperature"`
+	}
+
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid JSON: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	if req.Prompt == "" {
+		http.Error(w, "prompt is required", http.StatusBadRequest)
+		return
+	}
+
+	if req.ModelID == "" {
+		http.Error(w, "model_id is required", http.StatusBadRequest)
+		return
+	}
+
+	if req.MaxTokens == 0 {
+		req.MaxTokens = 200
+	}
+	if req.Temperature == 0 {
+		req.Temperature = 0.7
+	}
+
+	modelMeta, err := registry.GetModel(models.ModelID(req.ModelID))
+	if err != nil {
+		// Try with openrouter: prefix
+		modelMeta, err = registry.GetModel(models.ModelID("openrouter:" + req.ModelID))
+		if err != nil {
+			http.Error(w, "Model not found: "+err.Error(), http.StatusNotFound)
+			return
+		}
+	}
+
+	uaipReq := &uaip.UAIPRequest{
+		UAIP: uaip.UAIPHeader{
+			Version:   uaip.ProtocolVersion,
+			MessageID: fmt.Sprintf("model-%d", time.Now().UnixNano()),
+			Timestamp: time.Now(),
+		},
+		Payload: uaip.Payload{
+			Input: uaip.PayloadInput{
+				Data:   req.Prompt,
+				Format: "text",
+			},
+			OutputRequirements: uaip.OutputRequirements{
+				MaxTokens:   req.MaxTokens,
+				Temperature: req.Temperature,
+			},
+		},
+	}
+
+	ctx := r.Context()
+	resp, err := modelMeta.Adapter.GenerateText(ctx, modelMeta.ModelName, uaipReq)
+	if err != nil {
+		http.Error(w, "Query execution failed: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	response := map[string]interface{}{
+		"model_id":    req.ModelID,
+		"model_name":  modelMeta.DisplayName,
+		"response":    resp.Result.Data,
+		"tokens_used": resp.Result.TokensUsed,
+		"cost":        resp.Metadata.CostInfo.TotalCost,
+		"latency_ms":  resp.Result.ProcessingMs,
+		"quality":     resp.Result.Quality,
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(response)
+}
+
+// ============================================================================
+// Authentication Handlers
+// ============================================================================
+
+func handleSignUp(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req auth.SignUpRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid JSON: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	resp, err := authAPI.SignUp(r.Context(), req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(resp)
+}
+
+func handleSignIn(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req auth.SignInRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid JSON: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	resp, err := authAPI.SignIn(r.Context(), req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusUnauthorized)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(resp)
+}
+
+func handleSignOut(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	user, err := auth.RequireAuth(r.Context())
+	if err != nil {
+		http.Error(w, "Authentication required", http.StatusUnauthorized)
+		return
+	}
+
+	// Get token from header
+	authHeader := r.Header.Get("Authorization")
+	if authHeader == "" {
+		http.Error(w, "Authorization header required", http.StatusUnauthorized)
+		return
+	}
+
+	parts := strings.Split(authHeader, " ")
+	if len(parts) != 2 || parts[0] != "Bearer" {
+		http.Error(w, "Invalid authorization header", http.StatusUnauthorized)
+		return
+	}
+
+	err = authAPI.SignOut(r.Context(), parts[1])
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	response := map[string]interface{}{
+		"success": true,
+		"message": "Signed out successfully",
+		"user_id": user.ID,
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(response)
+}
+
+func handleGetSession(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	user, err := auth.RequireAuth(r.Context())
+	if err != nil {
+		http.Error(w, "Authentication required", http.StatusUnauthorized)
+		return
+	}
+
+	response := map[string]interface{}{
+		"user": map[string]interface{}{
+			"id":        user.ID,
+			"email":     user.Email,
+			"tenant_id": user.TenantID,
+			"org_id":    user.OrgID,
+		},
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(response)
+}
+
+func handleRefreshToken(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		RefreshToken string `json:"refresh_token"`
+	}
+
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid JSON: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	session, err := authAPI.RefreshToken(r.Context(), req.RefreshToken)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusUnauthorized)
+		return
+	}
+
+	response := map[string]interface{}{
+		"access_token":  session.AccessToken,
+		"refresh_token": session.RefreshToken,
+		"expires_in":    session.ExpiresIn,
+		"token_type":    session.TokenType,
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(response)
+}
+
+func handleGetUser(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	user, err := auth.RequireAuth(r.Context())
+	if err != nil {
+		http.Error(w, "Authentication required", http.StatusUnauthorized)
+		return
+	}
+
+	response := map[string]interface{}{
+		"user": map[string]interface{}{
+			"id":        user.ID,
+			"email":     user.Email,
+			"tenant_id": user.TenantID,
+			"org_id":    user.OrgID,
+		},
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(response)
+}
+
+// ============================================================================
+// Reasoning Handlers
+// ============================================================================
+
+func handleReasoningStart(w http.ResponseWriter, r *http.Request) {
+	reasoningAPI.HandleStartReasoning(w, r)
+}
+
+func handleReasoningStatus(w http.ResponseWriter, r *http.Request) {
+	reasoningAPI.HandleGetStatus(w, r)
+}
+
+func handleReasoningWebSocket(w http.ResponseWriter, r *http.Request) {
+	reasoningAPI.HandleWebSocket(w, r)
+}
+
+func handleMonitoringStats(w http.ResponseWriter, r *http.Request) {
+	reasoningAPI.HandleGetStats(w, r)
+}
+
+// ============================================================================
+// Dummy Adapter (for HuggingFace fallback)
+// ============================================================================
+
+type DummyAdapter struct{}
+
+func (d *DummyAdapter) Name() string { return "dummy" }
+func (d *DummyAdapter) Provider() string { return "dummy" }
+func (d *DummyAdapter) SupportedTasks() []models.TaskType { return []models.TaskType{} }
+func (d *DummyAdapter) RequiresAuth() bool { return false }
+func (d *DummyAdapter) GetCapabilities() models.ModelCapabilities {
+	return models.ModelCapabilities{}
+}
+func (d *DummyAdapter) GetCost() models.CostInfo {
+	return models.CostInfo{}
+}
+func (d *DummyAdapter) HealthCheck() error { return nil }
+func (d *DummyAdapter) GenerateText(ctx context.Context, modelName string, req *uaip.UAIPRequest) (*uaip.UAIPResponse, error) {
+	return nil, fmt.Errorf("dummy adapter cannot generate text")
+}
